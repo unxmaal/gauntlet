@@ -127,8 +127,14 @@ def backlog_problems(reg, led):
     for (cid, s), (_, old) in sorted(moved.items()):
         warnings.warn(f"{cid}: {old} moved to {s} since {reg.backlog_base}: keep its backlog line at the new path",
                       stacklevel=2)
+    joined = sorted(r for r in rows - had if r not in moved)
+    detected = {cid for cid, e in reg.index.items() if detectors.names(e)}
+    admitted = [(cid, s) for cid, s in joined if cid in detected] if joined and reg.pin_changed() else []
+    if admitted:
+        warnings.warn(f"the gauntlet pin changed since {reg.backlog_base}, so {len(admitted)} new backlog row(s) "
+                      "are admitted:\n  " + "\n  ".join(f"{cid} {s}" for cid, s in admitted), stacklevel=2)
     return out + [f"{cid}: {s} joined the backlog since {reg.backlog_base}: bind it or waive it instead"
-                  for cid, s in sorted(rows - had) if (cid, s) not in moved]
+                  for cid, s in joined if (cid, s) not in admitted]
 
 
 def stale(reg, led, marks):

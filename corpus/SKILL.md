@@ -583,6 +583,32 @@ its snapshot could not be opened (SoHoT #799, RULE #691); the star graph stayed
 stale while every sweep reported success (SoHoT #187, RULE #258). Shown in code,
 not yet bitten: node digests with no mtime in their key (SoHoT #1775).
 
+## Nothing and failed return the same value
+
+**Bitten:** 4.
+
+**Trigger:** does a read return [], {}, None or 0 both when there is nothing
+and when the read failed or hit the wrong store, and does the caller act on it
+or record it?
+
+**Tier:** 1 for store reads and store choosers; 2 for whether the caller acts
+on the value.
+
+**Test shape:** run the reader against an empty store, an unreadable store and
+the wrong store (a stale file beside the real one); only the first may report
+"none", and the others must say which store they read. Detector
+`empty_on_failure`: an except around a store or file read that returns an
+empty literal; a "none found" message shown for a value an except path leaves
+empty; a store chosen by the consumer's chooser call in more than one module.
+
+**Instances:** a ledger printed "no gateway requests in the window" over a
+store holding thousands of rows (SoHoT ERROR #1254); pass-over aging read a
+failing query as "no pass-overs" (FINDING #1111 item 5); readers that tested
+for the SQLite file read a stale file as the store and recorded its zeros
+(FINDING #1111 items 2 and 9); a booking lookup read a JS database client's returned
+`{ data: null, error }` as "no booking" and logged nothing; its test faked a throw, which
+the real client never does on a query error. Open: SoHoT #1781, #1782.
+
 ## A part's cost reported as the whole's
 
 **Bitten:** 3.
@@ -839,30 +865,6 @@ formatted labels, JSON read with `.get`, and SQL written in lowercase.
 prose and went silently off when GLOB was not translated (FINDING #1111 item
 5); an attachment test matched a substring inside a tag and declined full
 models for good (#949, RULE #829). Open: SoHoT #1777-#1779.
-
-## Nothing and failed return the same value
-
-**Bitten:** 3.
-
-**Trigger:** does a read return [], {}, None or 0 both when there is nothing
-and when the read failed or hit the wrong store, and does the caller act on it
-or record it?
-
-**Tier:** 1 for store reads and store choosers; 2 for whether the caller acts
-on the value.
-
-**Test shape:** run the reader against an empty store, an unreadable store and
-the wrong store (a stale file beside the real one); only the first may report
-"none", and the others must say which store they read. Detector
-`empty_on_failure`: an except around a store or file read that returns an
-empty literal; a "none found" message shown for a value an except path leaves
-empty; a store chosen by the consumer's chooser call in more than one module.
-
-**Instances:** a ledger printed "no gateway requests in the window" over a
-store holding thousands of rows (SoHoT ERROR #1254); pass-over aging read a
-failing query as "no pass-overs" (FINDING #1111 item 5); readers that tested
-for the SQLite file read a stale file as the store and recorded its zeros
-(FINDING #1111 items 2 and 9). Open: SoHoT #1781, #1782.
 
 ## A check whose input differs between the desk and CI
 

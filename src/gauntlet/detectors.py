@@ -866,23 +866,36 @@ def _committers(prod):
     return out
 
 
+def _from_base(rel, n):
+    pkg = rel.split("/")[:-1]
+    base = n.module or ""
+    if n.level:
+        up = pkg[:len(pkg) - (n.level - 1)] if n.level > 1 else pkg
+        base = ".".join(up + ([base] if base else []))
+    return base
+
+
 def _bound(rel, tree, by_name):
     # local name -> (dotted module, attribute or None) for each import in the module.
-    pkg = rel.split("/")[:-1]
     out = {}
     for n in _walk(tree):
         if isinstance(n, ast.Import):
             for a in n.names:
                 out[a.asname or a.name.split(".")[0]] = (a.name if a.asname else a.name.split(".")[0], None)
         elif isinstance(n, ast.ImportFrom):
-            base = n.module or ""
-            if n.level:
-                up = pkg[:len(pkg) - (n.level - 1)] if n.level > 1 else pkg
-                base = ".".join(up + ([base] if base else []))
+            base = _from_base(rel, n)
             for a in n.names:
+                if a.name == "*":
+                    continue
                 sub = f"{base}.{a.name}" if base else a.name
                 out[a.asname or a.name] = (sub, None) if sub in by_name else (base, a.name)
     return out
+
+
+def _stars(rel, tree):
+    # The modules a file star-imports, at module level.
+    return [_from_base(rel, n) for n in tree.body
+            if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)]
 
 
 def _dotted_expr(node):
@@ -971,6 +984,7 @@ class _Calls:
                 self.fns.setdefault((rel, name.rsplit(".", 1)[-1]), []).append(fn)
         self.by_name = _module_names(prod)
         self.bounds = {rel: _bound(rel, tree, self.by_name) for rel, tree in prod.items()}
+        self.stars = {rel: _stars(rel, tree) for rel, tree in prod.items()}
 
     def reach(self, rels, name, depth=_REEXPORT_DEPTH, seen=frozenset()):
         out = set()
@@ -978,9 +992,14 @@ class _Calls:
             if r in self.defs.get(name, {}):
                 out.add((r, name))
                 continue
+            if depth == 0 or (r, name) in seen:
+                continue
             mod, attr = self.bounds[r].get(name, (None, None))
-            if attr is not None and depth > 0 and (r, name) not in seen:
+            if attr is not None:
                 out |= self.reach(self.by_name.get(mod, ()), attr, depth - 1, seen | {(r, name)})
+            elif name not in self.bounds[r]:
+                for star in self.stars[r]:
+                    out |= self.reach(self.by_name.get(star, ()), name, depth - 1, seen | {(r, name)})
         return out
 
     def resolve(self, rel, f):
@@ -990,10 +1009,7 @@ class _Calls:
             return set(), False
         homes, bound = self.defs.get(name, {}), self.bounds[rel]
         if isinstance(f, ast.Name):
-            if rel in homes:
-                return {(rel, name)}, False
-            mod, attr = bound.get(name, (None, None))
-            return (self.reach(self.by_name.get(mod, ()), attr) if attr is not None else set()), False
+            return self.reach({rel}, name, _REEXPORT_DEPTH + 1), False
         if isinstance(f.value, ast.Name) and f.value.id in ("self", "cls"):
             return ({(rel, name)} if rel in homes else set()), False
         full, _ = _receiver(_dotted_expr(f.value), bound)
@@ -1010,7 +1026,7 @@ class _Calls:
         return bool(keys) and (all if every else any)(pred(k) for k in keys)
 
     def targets(self, entry):
-        # `pkg.mod:name` or `pkg/mod.py:name` -> the definitions it names, re-exports followed.
+        # `pkg.mod:name` or `pkg/mod.py:name` -> the definitions it names; a module outside the tree names nothing.
         where, _, name = entry.rpartition(":")
         name = name.rsplit(".", 1)[-1]
         if where.endswith(".py"):
@@ -1018,8 +1034,8 @@ class _Calls:
         else:
             rels = self.by_name.get(where, set())
         got = self.reach(rels, name)
-        if not got:
-            raise ValueError(f"commit_then_link committer {entry!r} names no definition in production code")
+        if rels and not got:
+            raise ValueError(f"commit_then_link committer {entry!r} names nothing its module defines or imports")
         return got
 
 
@@ -2190,7 +2206,13 @@ def uncached_key(trees, production=default_production, writers=()):
 
 _LIKE = re.compile(r"(?<![\w.])(?:\w+\.)?(\w+)\s+(?:NOT\s+)?(?:LIKE|GLOB)\b")
 _INSTR = re.compile(r"(?i)\binstr\s*\(\s*(?:\w+\.)?(\w+)")
+_ARGS = r"[^()]*(?:\([^()]*\)[^()]*)*"
+_SUBSTR = re.compile(r"(?i)(?:(?:=|!=|<>)\s*)?\b(?:substr|substring|left)\s*\(\s*(?:\w+\.)?(\w+)\s*,"
+                     + _ARGS + r"\)(\s*(?:=|!=|<>))?")
+_SQL_EQ = re.compile(r"(?<![\w.])(?:\w+\.)?(\w+)\s*(?:=|!=|<>)\s*(?:\?|'|:\w|\$\d|%s|%\()")
+_SQL_SET = re.compile(r"(?is)\bSET\b.*?(?=\bWHERE\b|$)")
 _REGEX = {"search", "match", "fullmatch", "findall", "finditer"}
+_SPLITS = {"split", "rsplit", "partition", "rpartition"}
 _TRIMS = {"strip", "lstrip", "rstrip", "lower", "upper", "casefold"}
 
 
@@ -2220,8 +2242,32 @@ def _needle(e):
     return isinstance(e, (ast.Name, ast.Attribute)) and _upper(e.id if isinstance(e, ast.Name) else e.attr)
 
 
+def _index(e):
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub):
+        e = e.operand
+    return isinstance(e, ast.Constant) and type(e.value) is int
+
+
+def _sentence(e):
+    # A string literal or f-string of more than one word, an interpolation counting as one.
+    if _str(e) is not None:
+        return len(_str(e).split()) > 1
+    if isinstance(e, ast.JoinedStr):
+        return sum(len(v.value.split()) if isinstance(v, ast.Constant) else 1 for v in e.values) > 1
+    return False
+
+
 def _prose_subject(n):
-    # The expression a call or comparison matches a fixed needle against, or None.
+    # The expression a call, comparison, split or prefix slice reads a decision out of, or None.
+    if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice):
+        s = n.slice
+        return n.value if s.lower is None and s.upper is not None and s.step is None else None
+    if (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Attribute)
+            and n.value.func.attr in _SPLITS and _index(n.slice)):
+        return n.value.func.value
+    if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.ops[0], (ast.Eq, ast.NotEq)):
+        left, right = n.left, n.comparators[0]
+        return right if _sentence(left) else left if _sentence(right) else None
     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
         name, recv = n.func.attr, n.func.value
         if name in ("startswith", "endswith") and n.args and _needle(n.args[0]):
@@ -2237,9 +2283,22 @@ def _prose_subject(n):
     return None
 
 
+def _kept_fields(tree, fields):
+    # (scope, local name) -> the configured field one plain assignment copied into it.
+    owner = _innermost(tree)
+    out = {}
+    for n in _walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            field = _field_of(n.value)
+            if field in fields:
+                out[owner.get(id(n), "<module>"), n.targets[0].id] = field
+    return out
+
+
 def prose_match(trees, production=default_production, fields=(), migrations=()):
-    """A decision read back out of a sentence: SQL LIKE/GLOB/instr, startswith/endswith, `"x" in` or a regex on a
-    field the consumer names as stored prose (`fields`, such as note, detail, reason). Finds nothing until told.
+    """A decision read back out of a sentence: SQL LIKE/GLOB/instr/substr/equality, startswith/endswith, `"x" in`,
+    a regex, a split, a prefix slice or a sentence equality on a field the consumer names as stored prose (`fields`,
+    such as note, detail, reason). Finds nothing until told.
     Paths under `migrations` are skipped: a migration lifting old prose into a column is the fix, not the defect."""
     fields = set(fields)
     out = []
@@ -2250,13 +2309,18 @@ def prose_match(trees, production=default_production, fields=(), migrations=()):
         for qual, line, text in _strings(tree):
             if not _SQL_START.search(text):
                 continue
-            for m in list(_LIKE.finditer(text)) + list(_INSTR.finditer(text)):
+            reads = [*_LIKE.finditer(text), *_INSTR.finditer(text), *_SQL_EQ.finditer(_SQL_SET.sub(" ", text)),
+                     *(m for m in _SUBSTR.finditer(text) if m.group(0).startswith(("=", "!", "<")) or m.group(2))]
+            for m in reads:
                 if m.group(1) in fields:
                     found.setdefault((qual, m.group(1)), (line, "SQL"))
         owner = _innermost(tree)
+        kept = _kept_fields(tree, fields)
         for n in _walk(tree):
             subject = _prose_subject(n)
             field = _field_of(subject) if subject is not None else None
+            if field not in fields and isinstance(subject, ast.Name):
+                field = kept.get((owner.get(id(n), "<module>"), subject.id))
             if field in fields:
                 found.setdefault((owner.get(id(n), "<module>"), field), (n.lineno, "Python"))
         for (qual, field), (line, how) in sorted(found.items()):

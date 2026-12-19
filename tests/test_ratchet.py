@@ -169,6 +169,76 @@ def test_a_row_that_joins_the_backlog_fails_even_when_another_leaves(three_rows)
     assert _backlog(reg) == [want]
 
 
+_PYPROJECT = ('[project]\nname = "app"\ndependencies = ["requests>=2"]\n\n[dependency-groups]\n'
+              'dev = ["pytest", "gauntlet @ git+https://example.invalid/gauntlet@v{v}"]\n')
+_LOCK = ('version = 1\n\n[[package]]\nname = "gauntlet"\nversion = "{v}"\n'
+         'source = {{ git = "https://example.invalid/gauntlet?rev=v{v}#{sha}" }}\n\n'
+         '[[package]]\nname = "pytest"\nversion = "8.0.0"\n')
+_BLIND = "a-statistic-blind-to-the-effect-under-test"
+
+
+def _pins(root, v="0.1.0", lock_v="0.1.0", sha="aaa", extra=""):
+    (root / "pyproject.toml").write_text(_PYPROJECT.format(v=v).replace('"requests>=2"', f'"requests>=2"{extra}'),
+                                         encoding="utf-8")
+    (root / "uv.lock").write_text(_LOCK.format(v=lock_v, sha=sha), encoding="utf-8")
+
+
+def _join_delta(reg, also=""):
+    (reg.root / "app" / "delta.py").write_text(_table("DELTA"), encoding="utf-8")
+    (reg.root / "backlog.txt").write_text(_rows("ALPHA", "BRAVO", "CHARLIE", "DELTA") + also, encoding="utf-8")
+
+
+def test_a_pin_bump_admits_new_rows_of_detected_classes_and_says_so(three_rows):
+    reg, skill_dir = three_rows
+    _pins(reg.root)
+    _publish(reg.root)
+    _join_delta(reg)
+    _pins(reg.root, v="0.2.0", lock_v="0.2.0", sha="bbb")
+    with pytest.warns(UserWarning, match=f"(?s)pin changed since origin/main.*{CLOSED} app/delta.py:DELTA"):
+        assert _backlog(reg) == []
+    with pytest.warns(UserWarning):
+        assert _failing(reg, skill_dir) == []
+    _pins(reg.root, lock_v="0.1.0", sha="ccc")
+    with pytest.warns(UserWarning, match="app/delta.py:DELTA"):
+        assert _backlog(reg) == []
+
+
+def test_a_pin_bump_does_not_admit_a_row_whose_class_has_no_detector(three_rows):
+    reg, _ = three_rows
+    _pins(reg.root)
+    _publish(reg.root)
+    _join_delta(reg, also=f"{_BLIND} app/t.py:median\n")
+    _pins(reg.root, v="0.2.0", lock_v="0.2.0")
+    with pytest.warns(UserWarning, match="app/delta.py:DELTA"):
+        assert _backlog(reg) == [
+            f"{_BLIND}: app/t.py:median is bound, waived or gone: remove it from the backlog",
+            f"{_BLIND}: app/t.py:median joined the backlog since origin/main: bind it or waive it instead"]
+
+
+def test_a_new_row_without_a_pin_change_still_fails(three_rows):
+    reg, _ = three_rows
+    _pins(reg.root)
+    _publish(reg.root)
+    _join_delta(reg)
+    _pins(reg.root, extra=', "rich"')
+    (reg.root / "uv.lock").write_text(_LOCK.format(v="0.1.0", sha="aaa").replace("8.0.0", "8.1.0"), encoding="utf-8")
+    want = [f"{CLOSED}: app/delta.py:DELTA joined the backlog since origin/main: bind it or waive it instead"]
+    assert _backlog(reg) == want
+
+
+def test_the_pin_reads_requirements_sources_and_lock_entries_only():
+    pin = registry.gauntlet_pin
+    base = pin(_PYPROJECT.format(v="1"), _LOCK.format(v="1", sha="a"))
+    assert pin(_PYPROJECT.format(v="1") + "\n[tool.ruff]\nline-length = 99\n", _LOCK.format(v="1", sha="a")) == base
+    assert pin(_PYPROJECT.format(v="2"), _LOCK.format(v="1", sha="a")) != base
+    assert pin(_PYPROJECT.format(v="1"), _LOCK.format(v="1", sha="b")) != base
+    sourced = _PYPROJECT.format(v="1") + '\n[tool.uv.sources]\ngauntlet = { git = "https://example.invalid", rev = "x" }\n'
+    assert pin(sourced, _LOCK.format(v="1", sha="a")) != base
+    assert pin(_PYPROJECT.format(v="1").replace("gauntlet @", "gauntlet-extras @"), None) == pin(
+        _PYPROJECT.format(v="2").replace("gauntlet @", "gauntlet-extras @"), None)
+    assert pin(None, None) == pin("", "")
+
+
 def test_a_backlog_with_no_base_to_hold_it_to_fails_with_the_fetch_step(consumer):
     reg, skill_dir = consumer
     (reg.root / "tests" / "test_t.py").write_text("def test_size():\n    pass\n", encoding="utf-8")

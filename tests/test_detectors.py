@@ -1,6 +1,8 @@
 """Tier-2 trigger detectors: each fires on its positive fixture and stays quiet on its negative one."""
 
 import re
+
+import pytest
 from gauntlet import detectors, registry
 
 
@@ -548,12 +550,46 @@ def test_a_qualified_committer_matches_only_calls_that_resolve_to_that_definitio
     assert fired("x.py:decide") == ["app/cx.py:f"]
     assert fired("app.pkg:decide") == ["app/cx.py:f"]
     assert fired("app.x:decide", "app.y:decide") == ["app/co.py:f", "app/cx.py:f", "app/cy.py:f"]
-    try:
-        fired("app.z:decide")
-    except ValueError as e:
-        assert "app.z:decide" in str(e)
-    else:
-        raise AssertionError("a qualified committer naming nothing was accepted")
+    for entry in ("app.x:nothing", "app/x.py:nothing", "app.pkg:nothing"):
+        try:
+            fired(entry)
+        except ValueError as e:
+            assert entry in str(e)
+        else:
+            raise AssertionError(f"{entry} names nothing its module defines and was accepted")
+
+
+def test_a_qualified_committer_whose_module_is_not_in_the_tree_is_skipped():
+    fixture = {"app/one.py": "from app import x\n" + _CALLS.format("x"), "app/x.py": _DECIDE_PLAIN}
+    for entry in ("app.gone:decide", "gone.py:decide", "app/gone/store.py:decide"):
+        assert detectors.commit_then_link(detectors.parse(fixture), committers=(entry,)) == []
+    config = {"commit_then_link": {"committers": ("app.gone:decide", "app.x:decide")}}
+    got = detectors.run(detectors.parse(fixture), {"c": {"detector": "commit_then_link"}}, config=config)
+    assert sorted(h.site for h in got["c"]) == ["app/one.py:f"]
+
+
+_LINKED = "    conn.execute(\"INSERT INTO log (v) VALUES (?)\", (v,))\n"
+
+
+@pytest.mark.parametrize("init", ["from .store import decide\n", "from pkg.store import decide\n",
+                                  "from pkg.store import *\n", "from .store import *\n"])
+@pytest.mark.parametrize("call", ["import pkg\ndef f(conn, x):\n    v = pkg.decide(conn, x)\n",
+                                  "from pkg import decide\ndef f(conn, x):\n    v = decide(conn, x)\n"])
+def test_a_qualified_committer_through_a_package_re_export_removes_the_bare_names_false_hit(init, call):
+    other = "def decide(conn, x):\n    return conn.execute(\"SELECT id FROM t WHERE x = ?\", (x,)).fetchone()\n"
+    files = {"pkg/__init__.py": init, "pkg/store.py": _DECIDE_PLAIN, "pkg/use.py": call + _LINKED,
+             "tool/__init__.py": "", "tool/near.py": other,
+             "tool/use.py": "from tool import near\ndef g(conn, x):\n    v = near.decide(conn, x)\n" + _LINKED}
+    trees = detectors.parse(files)
+
+    def fired(*committers):
+        return sorted(h.site for h in detectors.commit_then_link(trees, committers=committers))
+    assert fired() == []
+    assert fired("decide") == ["pkg/use.py:f", "tool/use.py:g"]
+    for entry in ("pkg.store:decide", "pkg:decide", "pkg/store.py:decide", "pkg/__init__.py:decide"):
+        assert fired(entry) == ["pkg/use.py:f"], entry
+    committing = {**files, "pkg/store.py": _DECIDE_PLAIN.replace("    return", "    conn.commit()\n    return")}
+    assert sorted(h.site for h in detectors.commit_then_link(detectors.parse(committing))) == ["pkg/use.py:f"]
 
 
 _HELPERS = ("from app import q\n"
@@ -1031,7 +1067,7 @@ def test_a_decision_matched_out_of_stored_prose_is_found():
 
 def test_prose_compared_whole_external_text_and_its_blind_spots_are_left_alone():
     innocent = {"app/gate.py": (
-        "def by_column(conn):\n    return conn.execute(\"SELECT id FROM verdicts WHERE reason = ? AND lane = 'repo'\")\n"
+        "def by_column(conn):\n    return conn.execute(\"SELECT id FROM verdicts WHERE kind = ? AND lane = 'repo'\")\n"
         "def external(proc):\n    return proc.stderr.startswith(\"error\")\n"
         "def named(row):\n    return row[\"name\"].startswith(\"Qwen\")\n"
         "def show(detail):\n    print(detail)\n"
@@ -1044,6 +1080,46 @@ def test_prose_compared_whole_external_text_and_its_blind_spots_are_left_alone()
     assert prose_sites({**innocent, **bad}) == ["app/r.py:f:note"]
     lower = {"app/l.py": "def g(conn):\n    return conn.execute(\"select id from verdicts where detail like 'repo:%'\")\n"}
     assert prose_sites({**innocent, **lower}) == ["app/l.py:g:detail"]
+
+
+def test_prefix_reads_splits_and_sentence_equality_on_prose_are_found():
+    bad = {"app/q.py": (
+        "def bound(conn, x):\n    said = f\"retracted: {x}\"\n"
+        "    return conn.execute(\"SELECT id FROM v r WHERE substr(r.note, 1, ?) = ?\", (len(said), said))\n"
+        "def joined(conn):\n    return conn.execute(\"SELECT a.id FROM v a JOIN w b ON substr(a.detail, 1, length(b.k)) "
+        "= 'retracted: ' || b.until || ' is met'\")\n"
+        "def lefted(conn):\n    return conn.execute(\"select id from v where 'x: ' = left(why, 3)\")\n"
+        "def whole(conn, s):\n    return conn.execute(\"SELECT id FROM v WHERE reason = ?\", (s,))\n"
+        "def quoted(conn):\n    return conn.execute(\"DELETE FROM v WHERE v.outcome != 'done'\")\n"),
+        "app/p.py": (
+        "def sentence(row):\n    return row[\"note\"] == \"superseded by a newer run\"\n"
+        "def built(row, x):\n    return f\"retracted: {x}\" != row.detail\n"
+        "def sliced(note, n):\n    return note[:n] == \"retracted\"\n"
+        "def head(r):\n    return (r[\"why\"] or \"\").partition(\":\")[0] or \"other\"\n"
+        "def known(r, KNOWN):\n    h = r.reason.split(\":\", 1)[0]\n    return h if h in KNOWN else None\n"
+        "def tail(r):\n    return r.get(\"outcome\").rpartition(\" \")[-1]\n"
+        "def kept(row):\n    text = row[\"evidence\"] or \"\"\n    return text.split(\";\")[0]\n")}
+    assert prose_sites(bad) == [
+        "app/p.py:built:detail", "app/p.py:head:why", "app/p.py:kept:evidence", "app/p.py:known:reason",
+        "app/p.py:sentence:note", "app/p.py:sliced:note", "app/p.py:tail:outcome",
+        "app/q.py:bound:note", "app/q.py:joined:detail", "app/q.py:lefted:why", "app/q.py:quoted:outcome",
+        "app/q.py:whole:reason"]
+    assert prose_sites(bad, fields=()) == []
+
+
+def test_enum_like_equality_writes_and_unconfigured_fields_are_not_prose_reads():
+    innocent = {"app/q.py": (
+        "def enum(row, x):\n    return row[\"note\"] == \"done\" or row.outcome != \"failed\" or row.why == f\"{x}\"\n"
+        "def same(a, b):\n    return a.note == b.note\n"
+        "def write(conn, s):\n    conn.execute(\"UPDATE v SET note = ?, why = 'x y' WHERE id = ?\", (s, 1))\n"
+        "def upsert(conn, s):\n    conn.execute(\"INSERT INTO v (id, note) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "note = excluded.note\", (1, s))\n"
+        "def shown(conn):\n    return conn.execute(\"SELECT substr(note, 1, 40) FROM v\").fetchall()\n"
+        "def other(conn, row):\n    conn.execute(\"SELECT id FROM v WHERE title = ? AND substr(name, 1, 2) = 'ab'\")\n"
+        "    return row[\"name\"].split(\":\")[0], row.title[:3], row[\"label\"] == \"two words\"\n"
+        "def counted(note):\n    return note.split(\":\"), note[2:], note[1:4], note.partition(\":\")\n"
+        "def renamed(row):\n    body = row[\"body\"]\n    return body.split(\":\")[0]\n")}
+    assert prose_sites(innocent) == []
 
 
 _LEDGER = ("import json, sqlite3\nfrom app import store, deploy\n"

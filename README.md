@@ -23,7 +23,7 @@ gauntlet writes those shapes down and checks code against them. It has two parts
   caller, an effect a test run can trigger against live state.
 - **It adopts without a cleanup project.** `gauntlet init` records every existing hit as a backlog. Your suite
   passes on day one, and from then on only new hits fail. The backlog can only shrink: a row that is not in
-  the backlog at the merge base with `origin/main` fails.
+  the backlog at the merge base with `origin/main` fails, unless the same PR changes the gauntlet pin.
 - **Every hit leaves a decision behind.** You can't silence a hit. You bind a test that proves the site is safe,
   or you waive it with a written reason, and both are checked on every run. A binding or waiver whose site has gone
   away also fails, so the record can't go stale.
@@ -204,13 +204,13 @@ Install the skill, so Claude Code sessions load the corpus:
 
 Wire a repo, from its top directory:
 
-    uvx --from "gauntlet[hcl] @ git+https://github.com/unxmaal/gauntlet@v0.3.8" gauntlet init
+    uvx --from "gauntlet[hcl] @ git+https://github.com/unxmaal/gauntlet@v0.3.9" gauntlet init
     uv sync && uv run pytest tests/test_gauntlet.py
 
 `corpus/INSTALL.md` is the same procedure as a step-by-step runbook, including how to move a wired repo to a new
 tag. To look at the package without wiring anything:
 
-    pip install "git+https://github.com/unxmaal/gauntlet@v0.3.8"
+    pip install "git+https://github.com/unxmaal/gauntlet@v0.3.9"
     gauntlet classes          # the classes this version ships
     gauntlet corpus-dir       # where its copy of the corpus lives
 
@@ -219,7 +219,7 @@ whatever is in the local skill directory. `GAUNTLET_SKILL_DIR` overrides it.
 
 ### What `gauntlet init` writes
 
-    uvx --from "gauntlet[hcl] @ git+https://github.com/unxmaal/gauntlet@v0.3.8" gauntlet init [--root DIR] [--pin vX.Y.Z] [--force]
+    uvx --from "gauntlet[hcl] @ git+https://github.com/unxmaal/gauntlet@v0.3.9" gauntlet init [--root DIR] [--pin vX.Y.Z] [--force]
 
 In a Python repo it adds the pin to `[dependency-groups] dev` in `pyproject.toml`, never to an extra (with
 `python_version >= '3.12'` when `requires-python` admits older Pythons), and writes `tests/gauntlet/registry.py`,
@@ -227,7 +227,10 @@ In a Python repo it adds the pin to `[dependency-groups] dev` in `pyproject.toml
 hits as one sorted `<class id> <site>` row per line, so the first run passes and only a new hit fails. There is
 no pin: the ratchet compares the backlog with its copy at `git merge-base HEAD origin/main` as a set, so two
 branches that each delete different lines merge cleanly. A base whose skill snapshot is missing or different
-(the PR that wires or retargets the gauntlet) seeds the backlog instead. CI must check out with
+(the PR that wires or retargets the gauntlet) seeds the backlog instead. A PR that changes the gauntlet pin (a
+gauntlet requirement or `tool.uv.sources` entry in `pyproject.toml`, or gauntlet's version or source in `uv.lock`)
+may add rows for the hits the new version finds, as long as each row's class has a detector; the ratchet passes
+with a warning that lists them. A row added in any other PR fails. CI must check out with
 `fetch-depth: 0` (actions/checkout) so the base is there. To migrate from `backlog.json` and `BACKLOG_PIN`,
 write each row as a line of `backlog.txt`, `git rm` the JSON, and drop `backlog_pin` from the registry; a base
 that still holds `backlog.json` is read in its place. The index holds every corpus class a detector covers; `hcl` joins the front
@@ -302,8 +305,11 @@ name`, `from pkg.x import name`, with or without `as`) is followed to its defini
 cycle resolves to nothing. A call through a receiver no import names (a parameter or
 a local object) counts when every definition of that method name commits, and not when the name is ambiguous; name others with
 `{"commit_then_link": {"committers": ("put",)}}`, which match by name. A qualified entry, `"pkg.store:put"` or
-`"pkg/store.py:put"`, matches only calls that resolve to that definition (re-exports followed), and one that names no
-definition raises `ValueError`. The second write may happen inside a helper: passing the committed value to a
+`"pkg/store.py:put"`, matches only calls that resolve to that definition (re-exports followed, `import *` included),
+so it keeps a same-named function elsewhere from counting the way a bare name does. It adds nothing when the
+definition already commits in its own body. One whose module is in the scanned tree but neither defines nor
+imports the name raises `ValueError`; one whose module is not in the tree (a fixture tree in a detector unit
+test) is skipped. The second write may happen inside a helper: passing the committed value to a
 production function counts when that function, or a function it calls up to two calls deep, runs `INSERT`, `UPDATE` or
 `REPLACE` SQL without a dedup clause (a literal, or a string the function assigns to the name it executes), or makes a
 committing call. A helper is only followed through a call that
@@ -324,12 +330,18 @@ and uppercase SQL keywords are what mark a string as a query. `stored_pid_livene
 JSON file's writer and reader across modules by a shared path constant or expression, and reads a two-argument
 `replace` or `rename` as a move when called by name or through an imported module; name a wrapper with another name
 with `{"uncached_key": {"writers": ("pkg.atomic_file:swap",)}}` (`orphanable_child` takes the same `writers`). `prose_match` needs the
-fields that hold prose: `{"prose_match": {"fields": ("note", "detail", "reason")}}`. `empty_on_failure` finds
+fields that hold prose: `{"prose_match": {"fields": ("note", "detail", "reason")}}`. In SQL it reads `LIKE`,
+`GLOB`, `instr`, `substr(field, ...)` or `left(field, ...)` in an `=`, `!=` or `<>` comparison, and
+`field = ?` or `field = '...'` outside a `SET` clause. In Python it reads `startswith`, `endswith`, `"x" in`, a
+regex, `.split(sep)[i]`, `.rsplit`, `.partition` or `.rpartition` indexed, and `field[:n]`, whatever the result
+flows into, plus `==` or `!=` against a string literal or f-string of more than one word (`row["note"] == "done"`
+is left alone as an enum). A local assigned straight from a field (`text = row["note"] or ""`) counts as that
+field. `empty_on_failure` finds
 store choosers only once named: `{"empty_on_failure": {"choosers": ("backend",)}}`, and a module that defines a chooser
 is not a copy of it. `unpaired_column` reads the schema from `{"unpaired_column": {"migrations": ("app/migrations/",),
 "schema": ("app/schema.py",)}}` (`schema` defaults to `migrations`); neither path counts as a writer or reader, and a
-column whose rows are selected with `*` is read by a key lookup anywhere. All three match SQL by its uppercase keywords,
-so lowercase SQL is not seen. `one_sided_schema_check` needs the version names and the check entry points:
+column whose rows are selected with `*` is read by a key lookup anywhere. All three read SQL keywords in any case, while
+lowercase prose such as "select a job" stays prose. `one_sided_schema_check` needs the version names and the check entry points:
 `{"one_sided_schema_check": {"versions": ("SCHEMA_VERSION", "stored_schema"), "phases": ("smoke",), "markers":
 ("SMOKE_PHASE",)}}`. `effect_reachable` needs the effects and the live-run predicate, and refuses effect binaries
 (osascript, launchctl, ssh, gh and the like; override with `binaries`) unless the test guard lists them:
