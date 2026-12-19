@@ -344,7 +344,19 @@ def cmd_run(cfg, a):
                           load_pin(cfg).get(modules[0], ()))
     elif functions and (len(modules) != 1 or a.found):
         raise SystemExit("--function takes exactly one --module and no --found")
-    workdir = Path(a.workdir) if a.workdir else Path(tempfile.mkdtemp(prefix="mutation-"))
+    if a.workdir:
+        return _run_in(cfg, a, Path(a.workdir), modules, functions, temp=False)
+    workdir = Path(tempfile.mkdtemp(prefix="mutation-"))
+    try:
+        return _run_in(cfg, a, workdir, modules, functions, temp=True)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+LOG_TAIL = 40
+
+
+def _run_in(cfg, a, workdir, modules, functions, temp):
     tree = workdir / "tree"
     tree.mkdir(parents=True, exist_ok=True)
     copy_tree(cfg, tree)
@@ -380,7 +392,13 @@ def cmd_run(cfg, a):
     problems += broken
     for line in notes + problems + tally(found, pin):
         print(line)
-    print(f"mutmut log: {workdir / 'mutmut.log'}")
+    if not temp:
+        print(f"mutmut log: {workdir / 'mutmut.log'}")
+    elif problems:
+        # The temporary workdir is removed on exit, so the log's tail is the only copy the caller gets.
+        lines = (workdir / "mutmut.log").read_text(encoding="utf-8", errors="replace").splitlines()
+        print(f"mutmut log (last {LOG_TAIL} of {len(lines)} lines; workdir removed, pass --workdir to keep it):")
+        print("\n".join(lines[-LOG_TAIL:]))
     return 1 if problems else 0
 
 
