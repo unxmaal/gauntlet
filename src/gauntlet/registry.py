@@ -4,6 +4,7 @@ import ast
 import json
 import re
 import subprocess
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -53,12 +54,15 @@ class Registry:
             return {}
         return parse_backlog(Path(self.backlog_file).read_text(encoding="utf-8"), Path(self.backlog_file).suffix)
 
-    def base_backlog(self):
-        """The backlog at the merge base with backlog_base; None when that base predates this snapshot's wiring."""
+    def _base(self):
         base = _git(self.root, "merge-base", "HEAD", self.backlog_base)
         if base.returncode:
             raise LookupError(FETCH)
-        sha = base.stdout.strip()
+        return base.stdout.strip()
+
+    def base_backlog(self):
+        """The backlog at the merge base with backlog_base; None when that base predates this snapshot's wiring."""
+        sha = self._base()
         snap = _at(self.root, sha, self.snapshot_file)
         if snap is None or json.loads(snap) != json.loads(Path(self.snapshot_file).read_text(encoding="utf-8")):
             return None
@@ -68,6 +72,35 @@ class Registry:
             path = path.with_suffix(".json")
             text = _at(self.root, sha, path)
         return {} if text is None else parse_backlog(text, path.suffix)
+
+    def pin_changed(self):
+        """Whether the gauntlet requirement in pyproject.toml or its entry in uv.lock differs from the merge base."""
+        sha = self._base()
+        files = [Path(self.root) / "pyproject.toml", Path(self.root) / "uv.lock"]
+        here = [p.read_text(encoding="utf-8") if p.exists() else None for p in files]
+        there = [_at(self.root, sha, p) for p in files]
+        return gauntlet_pin(*here) != gauntlet_pin(*there)
+
+
+_GAUNTLET_REQ = re.compile(r"^\s*gauntlet(?![\w.-])")
+
+
+def gauntlet_pin(pyproject, lock):
+    """(requirements naming gauntlet in pyproject.toml, gauntlet's uv source, its uv.lock entries) as comparable text."""
+    def toml(text):
+        try:
+            return tomllib.loads(text) if text else {}
+        except tomllib.TOMLDecodeError:
+            return {"unparsed": text}
+    proj = toml(pyproject)
+    meta = proj.get("project", {})
+    lists = [meta.get("dependencies", []), *meta.get("optional-dependencies", {}).values(),
+             *proj.get("dependency-groups", {}).values()]
+    reqs = sorted(r for group in lists for r in group if isinstance(r, str) and _GAUNTLET_REQ.match(r))
+    source = proj.get("tool", {}).get("uv", {}).get("sources", {}).get("gauntlet")
+    locked = [{k: p.get(k) for k in ("version", "source")} for p in toml(lock).get("package", [])
+              if p.get("name") == "gauntlet"]
+    return json.dumps([reqs, source, locked, proj.get("unparsed")], sort_keys=True)
 
 
 def parse_backlog(text, suffix):
