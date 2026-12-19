@@ -503,3 +503,49 @@ def test_each_test_file_is_parsed_once_however_many_modules_ask_whether_it_is_pl
     found.add("x")
     assert "x" not in mutation.imported(texts["test_0.py"])
 
+
+
+def _mutation_dirs():
+    import tempfile
+    return {p.name for p in Path(tempfile.gettempdir()).glob("mutation-*")}
+
+
+def test_a_run_without_workdir_leaves_no_temporary_dir_behind(monkeypatch, tmp_path):
+    b = "harness/router.py"
+    _fake_run(monkeypatch, tmp_path, {b: []})
+    before = _mutation_dirs()
+    assert mutation.main(CFG, ["run", "--module", b]) == 0
+    assert _mutation_dirs() == before
+
+
+def test_a_crashing_run_without_workdir_still_removes_its_temporary_dir(monkeypatch, tmp_path):
+    b = "harness/router.py"
+    _fake_run(monkeypatch, tmp_path, {b: RuntimeError("kaboom")})
+    before = _mutation_dirs()
+    with pytest.raises(RuntimeError):
+        mutation.main(CFG, ["run", "--module", b])
+    assert _mutation_dirs() == before
+
+
+def test_a_broken_run_without_workdir_still_reports_its_log(monkeypatch, tmp_path, capsys):
+    b = "harness/router.py"
+    _fake_run(monkeypatch, tmp_path, {b: mutation.BrokenRun("boom")})
+    real = mutation.run_module
+    def run_module(cfg, tree, module, pyproject, log, *rest, **kw):
+        log.write("mutmut says: worker died\n")
+        log.flush()
+        return real(cfg, tree, module, pyproject, log, *rest, **kw)
+    monkeypatch.setattr(mutation, "run_module", run_module)
+    before = _mutation_dirs()
+    assert mutation.main(CFG, ["run", "--module", b]) == 1
+    out = capsys.readouterr().out
+    assert "boom" in out and "mutmut says: worker died" in out
+    assert _mutation_dirs() == before
+
+
+def test_a_run_with_workdir_keeps_its_dir_and_names_the_log(monkeypatch, tmp_path, capsys):
+    b = "harness/router.py"
+    _fake_run(monkeypatch, tmp_path, {b: []})
+    w = tmp_path / "w"
+    assert mutation.main(CFG, ["run", "--module", b, "--workdir", str(w)]) == 0
+    assert (w / "mutmut.log").exists() and f"mutmut log: {w / 'mutmut.log'}" in capsys.readouterr().out
