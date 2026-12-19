@@ -340,8 +340,8 @@ field. `empty_on_failure` finds
 store choosers only once named: `{"empty_on_failure": {"choosers": ("backend",)}}`, and a module that defines a chooser
 is not a copy of it. `unpaired_column` reads the schema from `{"unpaired_column": {"migrations": ("app/migrations/",),
 "schema": ("app/schema.py",)}}` (`schema` defaults to `migrations`); neither path counts as a writer or reader, and a
-column whose rows are selected with `*` is read by a key lookup anywhere. All three match SQL by its uppercase keywords,
-so lowercase SQL is not seen. `one_sided_schema_check` needs the version names and the check entry points:
+column whose rows are selected with `*` is read by a key lookup anywhere. All three read SQL keywords in any case, while
+lowercase prose such as "select a job" stays prose. `one_sided_schema_check` needs the version names and the check entry points:
 `{"one_sided_schema_check": {"versions": ("SCHEMA_VERSION", "stored_schema"), "phases": ("smoke",), "markers":
 ("SMOKE_PHASE",)}}`. `effect_reachable` needs the effects and the live-run predicate, and refuses effect binaries
 (osascript, launchctl, ssh, gh and the like; override with `binaries`) unless the test guard lists them:
